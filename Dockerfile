@@ -13,12 +13,12 @@ COPY web/ ./
 RUN pnpm run build
 
 
-FROM ghcr.io/astral-sh/uv:python3.13-bookworm-slim AS runtime
+FROM python:3.13-bookworm AS runtime
 
 
-ENV UV_COMPILE_BYTECODE=1 \
-    UV_LINK_MODE=copy \
-    UV_FROZEN=1
+ENV PYTHONDONTWRITEBYTECODE=1 \
+    PYTHONUNBUFFERED=1 \
+    PIP_NO_CACHE_DIR=1
 
 WORKDIR /app
 
@@ -27,30 +27,20 @@ RUN apt-get update \
     && apt-get install -y --no-install-recommends fluidsynth \
     && rm -rf /var/lib/apt/lists/*
 
-RUN --mount=type=cache,target=/root/.cache/uv \
-    --mount=type=bind,source=pyproject.toml,target=pyproject.toml \
-    --mount=type=bind,source=uv.lock,target=uv.lock \
-    uv sync --no-install-project
+RUN python -m pip install \
+    --index-url https://download.pytorch.org/whl/cpu \
+    torch
+
+COPY pyproject.toml README.md LICENSE ./
+COPY muscriptor/ ./muscriptor/
+COPY --from=web-builder /muscriptor/web_dist ./muscriptor/web_dist
+RUN python -m pip install .
 
 # Pre-fetch the soundfonts (253 MB: .sf2 for /auralize, .sf3 for the web UI)
-# into the HF hub cache so a fresh container doesn't download them on first
-# use. Runs off just the two files it needs, before the full source COPY,
-# so day-to-day code changes don't re-trigger the download.
-COPY muscriptor/soundfonts.py muscriptor/utils/download.py /tmp/prewarm/
-RUN /app/.venv/bin/python -c "\
-import sys; sys.path.insert(0, '/tmp/prewarm'); \
-import soundfonts, download; \
-download.download_if_necessary(soundfonts.SF2_URL); \
-download.download_if_necessary(soundfonts.SF3_URL)" \
-    && rm -rf /tmp/prewarm
-
-COPY pyproject.toml uv.lock README.md ./
-COPY muscriptor/ ./muscriptor/
-RUN --mount=type=cache,target=/root/.cache/uv \
-    uv sync
-
-COPY --from=web-builder /muscriptor/web_dist ./muscriptor/web_dist
+# into the image so a sleeping Space does not download them on every cold start.
+RUN python -c "from muscriptor.soundfonts import SF2_URL, SF3_URL; from muscriptor.utils.download import download_if_necessary; download_if_necessary(SF2_URL); download_if_necessary(SF3_URL)"
 
 
-EXPOSE 8000
-ENTRYPOINT ["uv", "run", "muscriptor", "serve", "--host", "0.0.0.0"]
+EXPOSE 7860
+ENTRYPOINT ["muscriptor", "serve", "--host", "0.0.0.0"]
+CMD ["--port", "7860", "--model", "medium", "--device", "cpu"]

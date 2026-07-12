@@ -13,7 +13,7 @@ import pytest
 from fastapi.testclient import TestClient
 
 from muscriptor.events import NoteEndEvent, NoteStartEvent, ProgressEvent
-from muscriptor.server import create_app, event_to_dict
+from muscriptor.server import _TranscriptionQueue, create_app, event_to_dict
 from muscriptor.transcription_model import TranscriptionModel
 
 
@@ -85,6 +85,66 @@ def test_event_to_dict_start_and_end():
     }
 
 
+def test_transcription_queue_is_fifo_and_reports_waiting_positions():
+    queue = _TranscriptionQueue(max_waiting=2)
+    first = queue.enqueue()
+    second = queue.enqueue()
+
+    with pytest.raises(OverflowError):
+        queue.enqueue()
+
+    assert queue.position(first) == 1
+    assert queue.position(second) == 2
+    assert queue.try_start(second) is False
+    assert queue.try_start(first) is True
+    assert queue.position(first) == 0
+    assert queue.position(second) == 1
+
+    third = queue.enqueue()
+    assert queue.position(third) == 2
+    queue.finish(first)
+    assert queue.try_start(third) is False
+    assert queue.try_start(second) is True
+    queue.finish(second)
+    assert queue.try_start(third) is True
+
+
+def test_transcription_queue_removes_disconnected_waiter():
+    queue = _TranscriptionQueue(max_waiting=2)
+    first = queue.enqueue()
+    second = queue.enqueue()
+    assert queue.try_start(first) is True
+
+    queue.finish(second)
+
+    assert queue.position(second) is None
+    assert queue.snapshot() == (True, 0)
+
+
+def test_transcribe_rejects_upload_over_limit(tmp_path):
+    client = TestClient(create_app(make_model(), max_upload_bytes=100))
+
+    response = client.post(
+        "/transcribe",
+        files={"file": ("silent.wav", _wav_bytes(tmp_path), "audio/wav")},
+    )
+
+    assert response.status_code == 413
+    assert "upload exceeds" in response.json()["detail"]
+
+
+def test_transcribe_rejects_audio_over_duration_limit(tmp_path):
+    client = TestClient(create_app(make_model(), max_audio_seconds=0.05))
+
+    response = client.post(
+        "/transcribe",
+        files={"file": ("silent.wav", _wav_bytes(tmp_path), "audio/wav")},
+    )
+
+    assert response.status_code == 413
+    assert "duration exceeds" in response.json()["detail"]
+
+
 def test_transcribe_streams_sse_events(tmp_path):
     s0 = NoteStartEvent(pitch=60, start_time=0.0, index=0, instrument="piano")
     s1 = NoteStartEvent(pitch=64, start_time=0.1, index=1, instrument="guitar")
@@ -106,10 +166,11 @@ def test_transcribe_streams_sse_events(tmp_path):
     assert resp.headers["content-type"].startswith("text/event-stream")
 
     parsed = _parse_sse(resp.text)
-    # Timing is always first, then note events and trailing MIDI bytes.
-    assert parsed[0]["type"] == "timing"
-    assert parsed[0]["effective_bpm"] == 120
-    assert parsed[1:-1] == [event_to_dict(e) for e in events]
+    # A start marker precedes timing, note events, and trailing MIDI bytes.
+    assert parsed[0] == {"type": "started"}
+    assert parsed[1]["type"] == "timing"
+    assert parsed[1]["effective_bpm"] == 120
+    assert parsed[2:-1] == [event_to_dict(e) for e in events]
     assert parsed[-1] == {
         "type": "midi",
         "data": base64.b64encode(FAKE_MIDI).decode("ascii"),
@@ -152,10 +213,11 @@ def test_transcribe_empty_stream(tmp_path):
         files={"file": ("silent.wav", _wav_bytes(tmp_path), "audio/wav")},
     )
     assert resp.status_code == 200
-    # No notes, but timing and the trailing MIDI event are still emitted.
+    # No notes, but start, timing, and the trailing MIDI event are still emitted.
     parsed = _parse_sse(resp.text)
-    assert parsed[0]["type"] == "timing"
-    assert parsed[1] == {
+    assert parsed[0] == {"type": "started"}
+    assert parsed[1]["type"] == "timing"
+    assert parsed[2] == {
         "type": "midi",
         "data": base64.b64encode(FAKE_MIDI).decode("ascii"),
     }
@@ -241,7 +303,7 @@ def test_transcribe_manual_timing_override_is_first_and_used_for_midi(tmp_path):
     )
 
     assert response.status_code == 200
-    timing = _parse_sse(response.text)[0]
+    timing = _parse_sse(response.text)[1]
     assert timing["type"] == "timing"
     assert timing["tempo_mode"] == "manual"
     assert timing["effective_bpm"] == 96

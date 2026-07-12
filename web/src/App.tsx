@@ -61,6 +61,7 @@ export function App() {
   const [screen, setScreen] = useState<Screen>("welcome");
   const [selectedFile, setSelectedFile] = useState<File | null>(null);
   const [appState, setAppState] = useState<AppState>("idle");
+  const [queuePosition, setQueuePosition] = useState<number | null>(null);
   // Shown on the welcome screen: a server-down notice (set when the /health
   // check fails) or a per-file error (set when a transcription is rejected).
   // null = healthy and no file error.
@@ -100,6 +101,7 @@ export function App() {
     rollRef,
     getConditioning: () => Array.from(condRef.current),
     progress,
+    setQueuePosition,
     // A failed transcription bounces back to the welcome screen with a message.
     onError: (message) => {
       setError({ kind: "file", message });
@@ -152,6 +154,7 @@ export function App() {
     setMidiRenderState({ status: "idle" });
     setUserScrolled(false);
     setAppState("idle");
+    setQueuePosition(null);
     setScreen("welcome");
   }
 
@@ -467,6 +470,7 @@ export function App() {
               and starting over. */}
           <OutputBar
             transcribing={appState === "transcribing"}
+            queuePosition={queuePosition}
             progressFillRef={progressFillRef}
             progressLabelRef={progressLabelRef}
             midiUrl={midiUrl}

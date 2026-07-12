@@ -14,6 +14,7 @@ import { IconChevron, IconDownload } from "./icons";
  */
 export function OutputBar(props: {
   transcribing: boolean;
+  queuePosition: number | null;
   progressFillRef: RefObject<HTMLDivElement | null>;
   progressLabelRef: RefObject<HTMLSpanElement | null>;
   midiUrl: string | null;
@@ -25,6 +26,7 @@ export function OutputBar(props: {
 }) {
   const {
     transcribing,
+    queuePosition,
     progressFillRef,
     progressLabelRef,
     midiUrl,
@@ -107,19 +109,35 @@ export function OutputBar(props: {
     <div className="col-span-full flex flex-wrap items-center gap-3 rounded-card border border-line bg-surface px-3.5 py-3">
       {transcribing && (
         <div className="flex min-w-48 flex-1 items-center gap-3">
-          <div className="h-1 flex-1 overflow-hidden rounded-full bg-bg">
-            <div
-              ref={progressFillRef}
-              className="h-full rounded-full bg-accent"
-              style={{ width: "0%" }}
-            />
-          </div>
-          <span
-            ref={progressLabelRef}
-            className="shrink-0 whitespace-nowrap font-mono text-xs tabular-nums text-faint"
-          >
-            estimating…
-          </span>
+          {queuePosition !== null ? (
+            <div className="flex flex-1 items-center gap-3" role="status" aria-live="polite">
+              <span
+                className="status-dot size-2.5 shrink-0 rounded-full bg-accent"
+                aria-hidden="true"
+              />
+              <span className="font-mono text-xs tabular-nums text-muted">
+                {queuePosition === 1
+                  ? "Waiting · next in queue"
+                  : `Waiting · position ${queuePosition} in queue`}
+              </span>
+            </div>
+          ) : (
+            <>
+              <div className="h-1 flex-1 overflow-hidden rounded-full bg-bg">
+                <div
+                  ref={progressFillRef}
+                  className="h-full rounded-full bg-accent"
+                  style={{ width: "0%" }}
+                />
+              </div>
+              <span
+                ref={progressLabelRef}
+                className="shrink-0 whitespace-nowrap font-mono text-xs tabular-nums text-faint"
+              >
+                estimating…
+              </span>
+            </>
+          )}
         </div>
       )}
 

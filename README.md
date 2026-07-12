@@ -1,3 +1,15 @@
+---
+title: MuScriptor CPU
+emoji: 🎹
+colorFrom: pink
+colorTo: gray
+sdk: docker
+app_port: 7860
+license: cc-by-nc-4.0
+models:
+  - MuScriptor/muscriptor-medium
+---
+
 <p align="center">
   <img src="web/logo_muscriptor_final.png" alt="MuScriptor logo" width="300">
 </p>
@@ -20,6 +32,16 @@ MuScriptor is the first music transcription model that has been trained on a lar
 - Provides a compact DAW-style 88-key piano roll with semitone lanes,
   black/white-key shading, octave labels, bar grids, playback, follow-playhead,
   click-to-seek, zoom, and Space-bar play/pause.
+- Runs public CPU inference through a single-worker FIFO queue. Waiting users
+  see their live queue position, and a new upload never cancels the job ahead
+  of it.
+
+### Hugging Face CPU Space
+
+The Docker Space runs `muscriptor-medium` on CPU, accepts one active
+transcription at a time, and keeps up to 20 additional requests in FIFO order.
+Uploads are limited to 100 MB and five minutes of audio. Add an `HF_TOKEN`
+Space secret from an account that has accepted the gated model license.
 
 <!-- TODO: record the demo GIF (web UI piano roll), save it as assets/demo.gif,
      then uncomment:

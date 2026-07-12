@@ -31,8 +31,17 @@ type ProgressMsg = {
   completed: number; // chunks transcribed so far
   total: number; // total chunks
 };
+type QueueMsg = { type: "queued"; position: number };
+type StartedMsg = { type: "started" };
 type TimingMsg = { type: "timing" } & Record<string, unknown>;
-type StreamedEvent = StartEvent | EndEvent | MidiEvent | ProgressMsg | TimingMsg;
+type StreamedEvent =
+  | StartEvent
+  | EndEvent
+  | MidiEvent
+  | ProgressMsg
+  | QueueMsg
+  | StartedMsg
+  | TimingMsg;
 
 async function responseError(resp: Response): Promise<string> {
   const text = await resp.text();
@@ -82,6 +91,8 @@ export interface TranscriptionDeps {
   getConditioning: () => string[];
   /** Smooths chunk-completion anchors into a live progress fraction + ETA. */
   progress: ProgressEstimator;
+  /** One-based FIFO waiting position; null once this job starts. */
+  setQueuePosition: (position: number | null) => void;
   /** Called when a (non-superseded) transcription fails, so the UI can recover.
    *  `message` is a user-facing explanation (server-sent when available). */
   onError: (message: string) => void;
@@ -113,6 +124,7 @@ export function useTranscription(deps: TranscriptionDeps) {
     rollRef,
     getConditioning,
     progress,
+    setQueuePosition,
     onError,
     setAppState,
     setInstruments,
@@ -288,6 +300,7 @@ export function useTranscription(deps: TranscriptionDeps) {
     clearMidi();
     onTiming(null);
     progress.reset();
+    setQueuePosition(null);
     midiFilenameRef.current = file.name.replace(/\.[^/.]+$/, "") + ".mid";
     setAppState("transcribing");
     // Resume the AudioContext now, while we still have the user-gesture
@@ -316,6 +329,15 @@ export function useTranscription(deps: TranscriptionDeps) {
         // it can't repopulate the piano roll / re-schedule old notes.
         if (isStale()) return;
         const ev = raw as StreamedEvent;
+        if (ev.type === "queued") {
+          setQueuePosition(ev.position);
+          continue;
+        }
+        if (ev.type === "started") {
+          setQueuePosition(null);
+          progress.reset();
+          continue;
+        }
         if (ev.type === "midi") {
           // Final event: the assembled MIDI file. Enables the download button.
           setMidi(ev.data);
@@ -340,11 +362,13 @@ export function useTranscription(deps: TranscriptionDeps) {
       // Stop the transport ~0.3 s after the last note ends.
       if (maxEnd > 0) audio.scheduleStop(maxEnd + 0.3);
       setAppState("done");
+      setQueuePosition(null);
     } catch (e) {
       // An abort (from being superseded) surfaces here as an error — ignore it
       // so it can't clobber the newer run.
       if (isStale() || controller.signal.aborted) return;
       setAppState("error");
+      setQueuePosition(null);
       // Prefer the server's explanation (e.g. an undecodable file) over a
       // generic message; fall back when the failure was a network error or
       // the server gave no detail.

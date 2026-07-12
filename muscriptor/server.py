@@ -19,10 +19,10 @@ import math
 import os
 import tempfile
 import threading
-import time
 import wave
+from collections import deque
 from pathlib import Path
-from typing import Annotated, Literal
+from typing import Annotated, Callable, Literal
 
 from fastapi import FastAPI, File, Form, HTTPException, UploadFile
 from fastapi.responses import FileResponse, Response, StreamingResponse
@@ -44,6 +44,12 @@ from muscriptor.utils.midi import (
     validate_time_signature,
 )
 from muscriptor.utils.timing import analyze_audio_timing
+
+
+DEFAULT_MAX_UPLOAD_BYTES = 100 * 1024 * 1024
+DEFAULT_MAX_AUDIO_SECONDS = 5 * 60.0
+DEFAULT_MAX_QUEUE_SIZE = 20
+QUEUE_UPDATE_SECONDS = 0.75
 
 
 class _ApiModel(BaseModel):
@@ -195,25 +201,90 @@ def _validate_render_timing(timing: TimingSettingsPayload, duration: float) -> N
         raise ValueError("first_bar_time cannot extend past timing.duration")
 
 
-def _make_release_once(lock: threading.Lock):
-    """Return a callable that releases `lock` at most once.
+@dataclasses.dataclass(eq=False)
+class _QueueTicket:
+    number: int
 
-    Safe to call from multiple cleanup paths (generator finally + response
-    background task), possibly from different threads, without risking a
-    double-release RuntimeError.
-    """
+
+class _TranscriptionQueue:
+    """Process-local, single-worker FIFO queue for model inference."""
+
+    def __init__(self, max_waiting: int):
+        if max_waiting < 1:
+            raise ValueError("max_waiting must be positive")
+        self.max_waiting = max_waiting
+        self._condition = threading.Condition()
+        self._waiting: deque[_QueueTicket] = deque()
+        self._active: _QueueTicket | None = None
+        self._next_number = 1
+
+    def enqueue(self) -> _QueueTicket:
+        with self._condition:
+            if len(self._waiting) >= self.max_waiting:
+                raise OverflowError("transcription queue is full")
+            ticket = _QueueTicket(self._next_number)
+            self._next_number += 1
+            self._waiting.append(ticket)
+            self._condition.notify_all()
+            return ticket
+
+    def try_start(self, ticket: _QueueTicket) -> bool:
+        with self._condition:
+            if (
+                self._active is None
+                and self._waiting
+                and self._waiting[0] is ticket
+            ):
+                self._waiting.popleft()
+                self._active = ticket
+                self._condition.notify_all()
+                return True
+            return self._active is ticket
+
+    def position(self, ticket: _QueueTicket) -> int | None:
+        """One-based waiting position, excluding the currently active job."""
+        with self._condition:
+            if self._active is ticket:
+                return 0
+            for index, queued in enumerate(self._waiting):
+                if queued is ticket:
+                    return index + 1
+            return None
+
+    def wait_for_change(self, timeout: float) -> None:
+        with self._condition:
+            self._condition.wait(timeout)
+
+    def finish(self, ticket: _QueueTicket) -> None:
+        with self._condition:
+            if self._active is ticket:
+                self._active = None
+            else:
+                try:
+                    self._waiting.remove(ticket)
+                except ValueError:
+                    pass
+            self._condition.notify_all()
+
+    def snapshot(self) -> tuple[bool, int]:
+        with self._condition:
+            return self._active is not None, len(self._waiting)
+
+
+def _make_call_once(callback: Callable[[], None]):
+    """Return a thread-safe callable that invokes `callback` at most once."""
     guard = threading.Lock()
-    released = False
+    called = False
 
-    def release():
-        nonlocal released
+    def call():
+        nonlocal called
         with guard:
-            if released:
+            if called:
                 return
-            released = True
-        lock.release()
+            called = True
+        callback()
 
-    return release
+    return call
 
 
 def event_to_dict(ev: NoteStartEvent | NoteEndEvent) -> dict:
@@ -226,24 +297,25 @@ def event_to_dict(ev: NoteStartEvent | NoteEndEvent) -> dict:
     }
 
 
-def create_app(model: TranscriptionModel, web_dir: str | Path | None = None) -> FastAPI:
+def create_app(
+    model: TranscriptionModel,
+    web_dir: str | Path | None = None,
+    *,
+    max_upload_bytes: int = DEFAULT_MAX_UPLOAD_BYTES,
+    max_audio_seconds: float = DEFAULT_MAX_AUDIO_SECONDS,
+    max_queue_size: int = DEFAULT_MAX_QUEUE_SIZE,
+) -> FastAPI:
     app = FastAPI(title="muscriptor")
-
-    transcribe_lock = threading.Lock()
-    lock_timeout_s = 60.0
-    # Cancel event of the run currently holding the lock (or the last one to
-    # have held it). A new /transcribe request sets it so an in-flight run
-    # stops at its next event boundary instead of transcribing to completion
-    # for a client that has moved on. This must not rely on TCP disconnects:
-    # aborts don't always reach us (e.g. port forwards / proxies that keep the
-    # upstream connection open after the browser aborts).
-    cancel_guard = threading.Lock()
-    current_cancel: threading.Event | None = None
-    request_generation = 0
+    transcription_queue = _TranscriptionQueue(max_queue_size)
 
     @app.get("/health")
     async def health():
-        return {"status": "ok"}
+        active, waiting = transcription_queue.snapshot()
+        return {
+            "status": "ok",
+            "transcribing": active,
+            "queue_waiting": waiting,
+        }
 
     @app.get("/instruments")
     async def list_instruments():
@@ -267,8 +339,12 @@ def create_app(model: TranscriptionModel, web_dir: str | Path | None = None) -> 
         tempo_bpm: Annotated[float | None, Form()] = None,
         time_signature: Annotated[str, Form()] = "auto",
     ) -> StreamingResponse:
-        nonlocal current_cancel, request_generation
-        data = await file.read()
+        data = await file.read(max_upload_bytes + 1)
+        if len(data) > max_upload_bytes:
+            raise HTTPException(
+                status_code=413,
+                detail=f"audio upload exceeds the {max_upload_bytes // (1024 * 1024)} MB limit",
+            )
         # PCM WAV goes through the stdlib reader (keeps WAV decoding byte-for-byte
         # identical to the CLI); anything that isn't a readable WAV (mp3, flac,
         # ogg, m4a, …) falls back to soundfile/libsndfile. A genuinely
@@ -285,6 +361,14 @@ def create_app(model: TranscriptionModel, web_dir: str | Path | None = None) -> 
                     status_code=400,
                     detail=f"could not decode audio file '{file.filename}': {e}",
                 ) from e
+
+        duration_seconds = wav.shape[-1] / sr
+        if duration_seconds > max_audio_seconds:
+            raise HTTPException(
+                status_code=413,
+                detail=f"audio duration exceeds the {max_audio_seconds / 60:g} minute limit",
+            )
+        del data
 
         unknown = [n for n in instruments if n not in MT3_FULL_PLUS_GROUP_NAMES]
         if unknown:
@@ -304,77 +388,37 @@ def create_app(model: TranscriptionModel, web_dir: str | Path | None = None) -> 
         except ValueError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
 
-        # Establish newest-request ordering before launching the parallel CPU
-        # analysis. Otherwise an older, slower analysis could finish last and
-        # incorrectly preempt a newer request already using the model.
-        with cancel_guard:
-            request_generation += 1
-            generation = request_generation
-            if current_cancel is not None:
-                current_cancel.set()
+        try:
+            ticket = transcription_queue.enqueue()
+        except OverflowError as exc:
+            raise HTTPException(
+                status_code=429,
+                detail="transcription queue is full; please try again later",
+            ) from exc
 
-        # This CPU-only pass happens before taking the model/GPU lock.  The
-        # estimate can therefore be sent as the first SSE item without adding
-        # any work to the serialized transcription critical section.
-        timing = await asyncio.to_thread(
-            analyze_audio_timing,
-            wav,
-            sr,
-            tempo_mode=tempo_mode,
-            tempo_bpm=tempo_bpm,
-            time_signature=parsed_time_signature,
-        )
-        with cancel_guard:
-            if generation != request_generation:
-                raise HTTPException(
-                    status_code=409,
-                    detail="transcription superseded by a newer request",
-                )
-
-        # Preempt whoever holds the lock, then wait for it. The short acquire
-        # timeout re-signals each second so that even a run that started while
-        # we were already waiting (another preempting request that beat us to
-        # the lock) gets cancelled too — the newest request always wins.
-        deadline = time.monotonic() + lock_timeout_s
-        while True:
-            with cancel_guard:
-                if generation != request_generation:
-                    raise HTTPException(
-                        status_code=409,
-                        detail="transcription superseded by a newer request",
-                    )
-                if current_cancel is not None:
-                    current_cancel.set()
-            remaining = deadline - time.monotonic()
-            if remaining <= 0:
-                raise HTTPException(
-                    status_code=503,
-                    detail="server busy: another transcription is in progress",
-                )
-            acquired = await asyncio.to_thread(
-                transcribe_lock.acquire, True, min(1.0, remaining)
-            )
-            if acquired:
-                break
-        with cancel_guard:
-            if generation != request_generation:
-                transcribe_lock.release()
-                raise HTTPException(
-                    status_code=409,
-                    detail="transcription superseded by a newer request",
-                )
-            cancel = threading.Event()
-            current_cancel = cancel
-
-        # Release exactly once, from whichever path runs first. The generator's
-        # finally covers normal completion, errors and mid-stream disconnects;
-        # the StreamingResponse background task covers the case where the client
-        # disconnects *before* the generator is ever iterated (so its finally
-        # would never run) — which otherwise leaks the lock forever.
-        release_lock = _make_release_once(transcribe_lock)
+        # Remove/release this exact ticket once, whichever cleanup path runs
+        # first. The response background task covers disconnects before the
+        # generator is first iterated; its finally covers all later exits.
+        finish_job = _make_call_once(lambda: transcription_queue.finish(ticket))
 
         def gen():
             try:
+                while not transcription_queue.try_start(ticket):
+                    position = transcription_queue.position(ticket)
+                    if position is None:
+                        return
+                    payload = json.dumps({"type": "queued", "position": position})
+                    yield f"data: {payload}\n\n"
+                    transcription_queue.wait_for_change(QUEUE_UPDATE_SECONDS)
+
+                yield 'data: {"type": "started"}\n\n'
+                timing = analyze_audio_timing(
+                    wav,
+                    sr,
+                    tempo_mode=tempo_mode,
+                    tempo_bpm=tempo_bpm,
+                    time_signature=parsed_time_signature,
+                )
                 events: list[NoteStartEvent | NoteEndEvent] = []
                 timing_payload = json.dumps({"type": "timing", **timing})
                 yield f"data: {timing_payload}\n\n"
@@ -388,11 +432,6 @@ def create_app(model: TranscriptionModel, web_dir: str | Path | None = None) -> 
                     batch_size=1,
                     no_eos_is_ok=True,
                 ):
-                    # A newer request preempted this run — stop generating
-                    # (closing the model.transcribe generator) and release the
-                    # lock via the finally, at most one chunk after the signal.
-                    if cancel.is_set():
-                        return
                     if isinstance(ev, ProgressEvent):
                         # Coarse chunk-completion anchor — forward it but keep it
                         # out of the note list the MIDI file is built from.
@@ -411,8 +450,6 @@ def create_app(model: TranscriptionModel, web_dir: str | Path | None = None) -> 
                 # All notes streamed — build the MIDI file in memory (reusing the
                 # exact `muscriptor transcribe` logic) and send it as a final event
                 # with the bytes base64-encoded.
-                if cancel.is_set():
-                    return
                 signature = timing["time_signature"]
                 midi_bytes = model.events_to_midi_bytes(
                     iter(events),
@@ -429,12 +466,12 @@ def create_app(model: TranscriptionModel, web_dir: str | Path | None = None) -> 
                 payload = json.dumps({"type": "midi", "data": midi_b64})
                 yield f"data: {payload}\n\n"
             finally:
-                release_lock()
+                finish_job()
 
         return StreamingResponse(
             gen(),
             media_type="text/event-stream",
-            background=BackgroundTask(release_lock),
+            background=BackgroundTask(finish_job),
             headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"},
         )
 
