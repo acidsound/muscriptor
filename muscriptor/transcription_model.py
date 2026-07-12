@@ -8,7 +8,7 @@ import re
 import sys
 import time
 import warnings
-from collections.abc import Callable, Iterator
+from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -83,6 +83,7 @@ def _resolve_source(weights_path: str | Path | None) -> str | Path:
     if isinstance(weights_path, str) and weights_path in _MODEL_SIZES:
         return _HF_REPO_TEMPLATE.format(size=weights_path)
     return weights_path
+
 
 _SAMPLE_RATE = 16000
 # Must match the segment duration used during training / evaluation.
@@ -525,7 +526,16 @@ class TranscriptionModel:
         return self.events_to_midi_bytes(events)
 
     def events_to_midi_bytes(
-        self, events: Iterator[NoteStartEvent | NoteEndEvent | ProgressEvent]
+        self,
+        events: Iterator[NoteStartEvent | NoteEndEvent | ProgressEvent],
+        *,
+        tempo_bpm: float = 120,
+        tempo_map: Sequence[Mapping[str, float] | tuple[float, float]] | None = None,
+        time_signature: tuple[int, int] = (4, 4),
+        first_bar_time: float = 0.0,
+        downbeat_times: Iterable[float] | None = None,
+        quantize: str = "off",
+        quantize_strength: float = 1.0,
     ) -> bytes:
         """Reassemble Notes from a NoteStart/NoteEnd stream and serialize MIDI.
 
@@ -561,7 +571,16 @@ class TranscriptionModel:
         # don't drift from earlier reference outputs.
         notes = validate_notes(notes, fix=True)
         notes = trim_overlapping_notes(notes, sort=True)
-        midi = notes_to_midi(notes)
+        midi = notes_to_midi(
+            notes,
+            tempo_bpm=tempo_bpm,
+            tempo_map=tempo_map,
+            time_signature=time_signature,
+            first_bar_time=first_bar_time,
+            downbeat_times=downbeat_times,
+            quantize=quantize,
+            quantize_strength=quantize_strength,
+        )
         buf = io.BytesIO()
         midi.save(file=buf)
         return buf.getvalue()

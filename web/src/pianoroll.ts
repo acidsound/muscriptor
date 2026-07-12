@@ -1,3 +1,5 @@
+import type { TimingSettings } from "./timing";
+
 export interface RollNote {
   pitch: number;
   start: number;
@@ -39,11 +41,43 @@ const MAX_PX_PER_PITCH = 160;
 const PITCH_MIN = 21; // A0
 const PITCH_MAX = 108; // C8
 /** Top of the auto-fit view; higher pitches are reachable only by zooming. */
-const DEFAULT_PITCH_TOP = 84; // C6
-const DEFAULT_PITCH_RANGE = DEFAULT_PITCH_TOP - PITCH_MIN + 1; // 64
+const DEFAULT_PITCH_TOP = PITCH_MAX; // C8 — show the complete 88-key range
+const DEFAULT_PITCH_RANGE = PITCH_MAX - PITCH_MIN + 1; // 88
+
+/** Earliest drawable timeline second, including an edited negative pickup. */
+function timelineContentStart(firstBarTime: number | undefined): number {
+  return Math.min(0, firstBarTime ?? 0);
+}
+
+/** Clamp a viewport without assuming that the timeline begins at zero. */
+function clampTimelineOffset(
+  offset: number,
+  contentStart: number,
+  contentEnd: number,
+  viewSeconds: number,
+): number {
+  const maxOffset = Math.max(contentStart, contentEnd - viewSeconds);
+  return Math.max(contentStart, Math.min(offset, maxOffset));
+}
 
 /** Width in px of the piano-key strip on the left edge. */
 export const KEY_WIDTH = 56;
+
+interface BeatGridLine {
+  time: number;
+  /** Integer beat offset from the editable downbeat anchor. */
+  beatIndex: number;
+  /** Set for backend-observed downbeats, whose phase is more precise. */
+  observedDownbeat?: boolean;
+  /** One-based ordinal from the observed downbeat sequence. */
+  observedBarNumber?: number;
+}
+
+interface BeatGridCache {
+  from: number;
+  to: number;
+  lines: BeatGridLine[];
+}
 
 /** Black keys within an octave (C=0): C#, D#, F#, G#, A#. */
 function isBlackKey(pitch: number): boolean {
@@ -95,7 +129,7 @@ export class PianoRoll {
   private latestNoteStart = 0;
   /** Frontier actually drawn; eases toward the target each frame for a smooth glide. */
   private transcribedSmooth = 0;
-  /** Seconds-from-start of the left edge when the user has taken over scrolling. */
+  /** Timeline second at the left edge when the user has taken over scrolling. */
   private userOffset: number | null = null;
   /** Last offset we rendered with — handy so external code knows what's visible. */
   private lastOffset = 0;
@@ -107,6 +141,12 @@ export class PianoRoll {
   private pitchTop = DEFAULT_PITCH_TOP;
   /** Loaded audio length in seconds; caps how far the time axis can scroll. */
   private contentDuration = 0;
+  /** Musical timing overlay. Notes themselves always remain in absolute seconds. */
+  private timingGrid: TimingSettings | null = null;
+  /** Original beat observations, cached until the user edits the grid. */
+  private timingObservedLines: BeatGridLine[] | null = null;
+  /** Cached beat-to-seconds conversion around the visible window. */
+  private beatGridCache: BeatGridCache | null = null;
 
   get pxPerSec(): number {
     return this._pxPerSec;
@@ -176,6 +216,72 @@ export class PianoRoll {
     this.contentDuration = seconds;
   }
 
+  /** Replace the musical grid without changing note geometry or playback. */
+  setTimingGrid(
+    settings: TimingSettings | null,
+    observations?: { beats: number[]; downbeats: number[] },
+  ) {
+    this.timingGrid =
+      settings === null
+        ? null
+        : {
+            ...settings,
+            tempoMap: settings.tempoMap.map((point) => ({ ...point })),
+          };
+    if (settings !== null && observations !== undefined && observations.beats.length > 0) {
+      const negativeAnchor = settings.firstBarTime < 0;
+      let anchorIndex = 0;
+      for (let i = 1; i < observations.beats.length; i++) {
+        if (
+          Math.abs(observations.beats[i] - settings.firstBarTime) <
+          Math.abs(observations.beats[anchorIndex] - settings.firstBarTime)
+        ) {
+          anchorIndex = i;
+        }
+      }
+      const byMillisecond = new Map<number, BeatGridLine>();
+      const lines: BeatGridLine[] = observations.beats.map((time, index) => ({
+        time,
+        beatIndex: negativeAnchor ? Math.round(this.gridBeatAt(time)) : index - anchorIndex,
+        observedDownbeat: false,
+      }));
+      for (const line of lines) byMillisecond.set(Math.round(line.time * 1000), line);
+      observations.downbeats.forEach((time, index) => {
+        const key = Math.round(time * 1000);
+        const existing = byMillisecond.get(key);
+        if (existing !== undefined) {
+          existing.observedDownbeat = true;
+          existing.observedBarNumber = negativeAnchor
+            ? Math.floor(this.gridBeatAt(time) / settings.numerator) + 1
+            : index + 1;
+        } else {
+          // Odd meters can place an observed downbeat between quarter-note
+          // beat lines. Keep it as its own bar line instead of losing it.
+          const line: BeatGridLine = {
+            time,
+            beatIndex: negativeAnchor ? Math.round(this.gridBeatAt(time)) : 0,
+            observedDownbeat: true,
+            observedBarNumber: negativeAnchor
+              ? Math.floor(this.gridBeatAt(time) / settings.numerator) + 1
+              : index + 1,
+          };
+          lines.push(line);
+          byMillisecond.set(key, line);
+        }
+      });
+      this.timingObservedLines = lines.sort((a, b) => a.time - b.time);
+    } else {
+      this.timingObservedLines = null;
+    }
+    this.beatGridCache = null;
+    // In follow mode, transport time zero is the natural reset position. If a
+    // pickup moves Bar 1 before it, reveal that anchor immediately. A manual
+    // userOffset is deliberately untouched.
+    if (this.userOffset === null && this.playhead <= 0.001 && this.contentStart() < 0) {
+      this.lastOffset = this.contentStart();
+    }
+  }
+
   /**
    * Feed the chunk-completion estimate of the transcribed span, or null when not
    * transcribing (which disables the tint). The drawn frontier is the max of this
@@ -213,6 +319,9 @@ export class PianoRoll {
     this.pxPerPitch = null;
     this.pitchTop = DEFAULT_PITCH_TOP;
     this.contentDuration = 0;
+    this.timingGrid = null;
+    this.timingObservedLines = null;
+    this.beatGridCache = null;
   }
 
   /** Add `deltaSeconds` to the left-edge offset, taking the view out of follow mode. */
@@ -308,16 +417,125 @@ export class PianoRoll {
     return Math.max(this.contentDuration, this.maxEnd());
   }
 
+  /** Start of the scrollable content, extended for a negative Bar 1 anchor. */
+  private contentStart(): number {
+    return timelineContentStart(this.timingGrid?.firstBarTime);
+  }
+
   /**
-   * Clamp a left-edge offset (seconds) to [0, contentEnd - viewSec] so the view
-   * can't scroll past the start or beyond the end of the audio. `pxPerSec` is
-   * passed in because callers (zoomTime) may be mid-change to it.
+   * Clamp a left-edge offset to [contentStart, contentEnd - viewSec]. The lower
+   * bound can be negative when Bar 1 is a pickup before audio time zero.
+   * `pxPerSec` is passed because callers (zoomTime) may be mid-change to it.
    */
   private clampOffset(offsetSec: number, pxPerSec: number): number {
     const contentW = this.canvas.getBoundingClientRect().width - KEY_WIDTH;
     const viewSec = contentW / pxPerSec;
-    const max = Math.max(0, this.contentEnd() - viewSec);
-    return Math.max(0, Math.min(offsetSec, max));
+    return clampTimelineOffset(offsetSec, this.contentStart(), this.contentEnd(), viewSec);
+  }
+
+  private gridBpmAt(time: number): number {
+    const settings = this.timingGrid!;
+    if (settings.tempoMode !== "map" || settings.tempoMap.length === 0) return settings.bpm;
+    let bpm = settings.bpm;
+    for (const point of settings.tempoMap) {
+      if (point.timeSeconds > time) break;
+      bpm = point.bpm;
+    }
+    return bpm;
+  }
+
+  private gridBeatRateAt(time: number): number {
+    const settings = this.timingGrid!;
+    return (Math.max(1, this.gridBpmAt(time)) / 60) * (settings.denominator / 4);
+  }
+
+  /** Continuous beat coordinate relative to firstBarTime across a tempo map. */
+  private gridBeatAt(time: number): number {
+    const settings = this.timingGrid!;
+    const anchor = settings.firstBarTime;
+    if (time === anchor) return 0;
+    if (settings.tempoMode !== "map" || settings.tempoMap.length === 0) {
+      return (time - anchor) * this.gridBeatRateAt(anchor);
+    }
+
+    const from = Math.min(anchor, time);
+    const to = Math.max(anchor, time);
+    let cursor = from;
+    let beats = 0;
+    for (const point of settings.tempoMap) {
+      if (point.timeSeconds <= from || point.timeSeconds >= to) continue;
+      beats += (point.timeSeconds - cursor) * this.gridBeatRateAt(cursor);
+      cursor = point.timeSeconds;
+    }
+    beats += (to - cursor) * this.gridBeatRateAt(cursor);
+    return time < anchor ? -beats : beats;
+  }
+
+  /** Invert gridBeatAt with a bounded binary search for variable tempo. */
+  private gridSecondsAtBeat(beat: number): number {
+    const settings = this.timingGrid!;
+    const anchor = settings.firstBarTime;
+    if (beat === 0) return anchor;
+    if (settings.tempoMode !== "map" || settings.tempoMap.length === 0) {
+      return anchor + beat / this.gridBeatRateAt(anchor);
+    }
+
+    const direction = beat > 0 ? 1 : -1;
+    const initialSpan = Math.max(1, Math.abs(beat) / this.gridBeatRateAt(anchor));
+    let near = anchor;
+    let far = anchor + direction * initialSpan;
+    // Expand until the target coordinate is bracketed. Valid BPM values make
+    // gridBeatAt strictly increasing, so this always converges quickly.
+    for (let i = 0; i < 32; i++) {
+      const farBeat = this.gridBeatAt(far);
+      if ((direction > 0 && farBeat >= beat) || (direction < 0 && farBeat <= beat)) break;
+      far = anchor + (far - anchor) * 2;
+    }
+    if (direction < 0) [near, far] = [far, near];
+    for (let i = 0; i < 42; i++) {
+      const mid = (near + far) / 2;
+      if (this.gridBeatAt(mid) < beat) near = mid;
+      else far = mid;
+    }
+    return (near + far) / 2;
+  }
+
+  private visibleBeatGrid(start: number, end: number): BeatGridLine[] {
+    if (this.timingObservedLines === null) return this.generatedBeatGrid(start, end);
+
+    const anchor = this.timingGrid!.firstBarTime;
+    // Audio-derived observations commonly begin at zero, so a negative edited
+    // Bar 1 may have no observed line. Prepend generated pickup beats through
+    // the first observation; retain the precise observed grid thereafter.
+    if (anchor < 0 && !this.timingObservedLines.some((line) => line.time <= anchor + 0.001)) {
+      const firstObserved = this.timingObservedLines[0]?.time ?? end;
+      const pickup = this.generatedBeatGrid(start, end).filter(
+        (line) => line.time < firstObserved - 0.001,
+      );
+      return [...pickup, ...this.timingObservedLines];
+    }
+    return this.timingObservedLines;
+  }
+
+  private generatedBeatGrid(start: number, end: number): BeatGridLine[] {
+    const cached = this.beatGridCache;
+    if (cached !== null && cached.from <= start && cached.to >= end) return cached.lines;
+
+    const padding = Math.max(1, end - start);
+    const from = start - padding;
+    const to = end + padding;
+    const firstBeat = Math.ceil(this.gridBeatAt(from) - 1e-7);
+    const lastBeat = Math.floor(this.gridBeatAt(to) + 1e-7);
+    const lines: BeatGridLine[] = [];
+    // The normal UI range is far below this guard; it only protects the canvas
+    // if malformed timing data creates an implausibly dense grid.
+    const count = Math.min(20_000, Math.max(0, lastBeat - firstBeat + 1));
+    for (let i = 0; i < count; i++) {
+      const beatIndex = firstBeat + i;
+      lines.push({ time: this.gridSecondsAtBeat(beatIndex), beatIndex });
+    }
+    this.beatGridCache = { from, to, lines };
+    return lines;
   }
 
   render() {
@@ -332,21 +550,37 @@ export class PianoRoll {
     // the left, e.g. on stop). Manual scrolling (userOffset !== null) wins.
     // The note area starts after the key strip; only that width shows time.
     const contentW = W - KEY_WIDTH;
-    const maxT = Math.max(this.maxEnd(), this.playhead + 1);
     const viewSec = contentW / this._pxPerSec;
     let offsetSec: number;
     if (this.userOffset !== null) {
       // Re-clamp each frame so a window resize or newly-streamed notes can't
       // leave the frozen view stranded past the content end.
-      offsetSec = Math.max(0, Math.min(this.userOffset, Math.max(0, this.contentEnd() - viewSec)));
+      offsetSec = clampTimelineOffset(
+        this.userOffset,
+        this.contentStart(),
+        this.contentEnd(),
+        viewSec,
+      );
     } else {
-      offsetSec = this.lastOffset;
-      if (this.playhead > offsetSec + viewSec * 0.66) {
-        offsetSec = this.playhead - viewSec * 0.66;
-      } else if (this.playhead < offsetSec) {
-        offsetSec = this.playhead;
+      // Stopped/rewound transport reveals a negative pickup and Bar 1. Once
+      // playback advances, normal follow behavior brings time zero and the
+      // performance into view.
+      if (this.playhead <= 0.001) {
+        offsetSec = this.contentStart();
+      } else {
+        offsetSec = this.lastOffset;
+        if (this.playhead > offsetSec + viewSec * 0.66) {
+          offsetSec = this.playhead - viewSec * 0.66;
+        } else if (this.playhead < offsetSec) {
+          offsetSec = this.playhead;
+        }
       }
-      offsetSec = Math.max(0, Math.min(offsetSec, Math.max(0, maxT - viewSec)));
+      offsetSec = clampTimelineOffset(
+        offsetSec,
+        this.contentStart(),
+        this.contentEnd(),
+        viewSec,
+      );
     }
     this.lastOffset = offsetSec;
     const pxPerSec = this._pxPerSec;
@@ -363,25 +597,71 @@ export class PianoRoll {
     ctx.rect(KEY_WIDTH, 0, contentW, H);
     ctx.clip();
 
-    // Pitch grid: faint horizontal stripes for C notes
-    ctx.fillStyle = "#16161c";
+    // DAW-style pitch lanes: every semitone gets its own row, with black-key
+    // pitches darker than white-key pitches so pitch is readable without
+    // tracing all the way back to the keyboard.
     for (let p = PITCH_MIN; p <= PITCH_MAX; p++) {
-      if (p % 12 === 0) {
-        const y = (pitchTop - p) * rowH;
-        ctx.fillRect(KEY_WIDTH, y, contentW, rowH);
+      const y = (pitchTop - p) * rowH;
+      if (y + rowH < 0 || y > H) continue;
+      ctx.fillStyle = isBlackKey(p) ? "#0d0f14" : "#171920";
+      ctx.fillRect(KEY_WIDTH, y, contentW, rowH);
+    }
+
+    // Musical timing grid when analysis is available; before that, retain the
+    // original one-second guide. Downbeats are brighter/thicker than beats.
+    if (this.timingGrid !== null) {
+      const numerator = Math.max(1, Math.round(this.timingGrid.numerator));
+      let lastLabelX = -Infinity;
+      for (const line of this.visibleBeatGrid(offsetSec, offsetSec + viewSec)) {
+        if (line.time < offsetSec || line.time > offsetSec + viewSec) continue;
+        const x = KEY_WIDTH + (line.time - offsetSec) * pxPerSec;
+        const isDownbeat =
+          line.observedDownbeat ??
+          ((line.beatIndex % numerator) + numerator) % numerator === 0;
+        ctx.strokeStyle = isDownbeat ? "rgba(255, 255, 255, 0.24)" : "rgba(255, 255, 255, 0.08)";
+        ctx.lineWidth = isDownbeat ? 1.5 : 1;
+        ctx.beginPath();
+        ctx.moveTo(x + 0.5, 0);
+        ctx.lineTo(x + 0.5, H);
+        ctx.stroke();
+
+        if (isDownbeat && x - lastLabelX >= 48) {
+          const bar = line.observedBarNumber ?? Math.floor(line.beatIndex / numerator) + 1;
+          ctx.fillStyle = "rgba(255, 255, 255, 0.46)";
+          ctx.font = "10px sans-serif";
+          ctx.textBaseline = "top";
+          ctx.fillText(`bar ${bar}`, x + 4, 4);
+          lastLabelX = x;
+        }
+      }
+    } else {
+      ctx.strokeStyle = "#22222a";
+      ctx.lineWidth = 1;
+      const startSec = Math.floor(offsetSec);
+      const endSec = Math.ceil(offsetSec + viewSec);
+      for (let s = startSec; s <= endSec; s++) {
+        const x = KEY_WIDTH + (s - offsetSec) * pxPerSec;
+        ctx.beginPath();
+        ctx.moveTo(x + 0.5, 0);
+        ctx.lineTo(x + 0.5, H);
+        ctx.stroke();
       }
     }
 
-    // Time grid: vertical lines every second.
-    ctx.strokeStyle = "#22222a";
-    ctx.lineWidth = 1;
-    const startSec = Math.floor(offsetSec);
-    const endSec = Math.ceil(offsetSec + viewSec);
-    for (let s = startSec; s <= endSec; s++) {
-      const x = KEY_WIDTH + (s - offsetSec) * pxPerSec;
+    // A 1 px separator for every semitone completes the piano-roll grid.
+    // C/B octave boundaries stay brighter, preserving the octave landmark.
+    for (let p = PITCH_MIN; p <= PITCH_MAX; p++) {
+      const boundaryY = (pitchTop - p + 1) * rowH;
+      if (boundaryY < 0 || boundaryY > H) continue;
+      const crispY = Math.round(boundaryY) + 0.5;
+      const octaveBoundary = p % 12 === 0;
+      ctx.strokeStyle = octaveBoundary
+        ? "rgba(226, 229, 240, 0.24)"
+        : "rgba(226, 229, 240, 0.075)";
+      ctx.lineWidth = 1;
       ctx.beginPath();
-      ctx.moveTo(x + 0.5, 0);
-      ctx.lineTo(x + 0.5, H);
+      ctx.moveTo(KEY_WIDTH, crispY);
+      ctx.lineTo(W, crispY);
       ctx.stroke();
     }
 
@@ -467,35 +747,77 @@ export class PianoRoll {
     rowH: number,
     pitchTop: number,
   ) {
-    const showLabels = rowH >= 8;
-    if (showLabels) {
-      ctx.font = "10px sans-serif";
-      ctx.textBaseline = "middle";
-    }
+    ctx.save();
+    const blackKeyWidth = Math.round(KEY_WIDTH * 0.64);
     for (let p = PITCH_MIN; p <= PITCH_MAX; p++) {
       const y = (pitchTop - p) * rowH;
       if (y + rowH < 0 || y > H) continue;
-      ctx.fillStyle = isBlackKey(p) ? "#23232b" : "#cfd2dc";
+
+      const black = isBlackKey(p);
+      // The full-width light surface is the keybed/white key beneath each
+      // semitone row. Black keys overlay only 64% of it, making their shorter
+      // physical shape immediately recognizable while the gesture area stays
+      // the full KEY_WIDTH.
+      ctx.fillStyle = p % 12 === 0 ? "#e6e6ec" : "#d2d4dc";
       ctx.fillRect(0, y, KEY_WIDTH, rowH);
+      if (black) {
+        ctx.fillStyle = "#1b1c23";
+        ctx.fillRect(0, y, blackKeyWidth, rowH);
+        // A subtle cap and drop edge keep the short black key distinct from
+        // the exposed keybed even at the default compact row height.
+        if (rowH >= 3) {
+          ctx.fillStyle = "rgba(255, 255, 255, 0.1)";
+          ctx.fillRect(1, y + 0.5, Math.max(0, blackKeyWidth - 3), 1);
+          ctx.fillStyle = "rgba(0, 0, 0, 0.38)";
+          ctx.fillRect(blackKeyWidth, y + 0.5, 3, Math.max(1, rowH - 1));
+        }
+        ctx.fillStyle = "#08090d";
+        ctx.fillRect(blackKeyWidth - 1, y, 1, rowH);
+      }
+
       // Thin separator between adjacent keys.
-      ctx.strokeStyle = "#16161c";
+      ctx.strokeStyle = black ? "rgba(4, 5, 8, 0.85)" : "rgba(38, 40, 48, 0.55)";
       ctx.lineWidth = 1;
       ctx.beginPath();
       ctx.moveTo(0, y + 0.5);
       ctx.lineTo(KEY_WIDTH, y + 0.5);
       ctx.stroke();
-      // Octave label on each C (MIDI 60 = C4).
-      if (showLabels && p % 12 === 0) {
-        ctx.fillStyle = "#16161c";
-        ctx.fillText(`C${p / 12 - 1}`, 4, y + rowH / 2);
+    }
+
+    // Octave IDs align with the horizontal C/B separators in the note area.
+    // Visibility is based on octave spacing rather than single-row height, so
+    // labels remain readable at the default 88-key fit without crowding when a
+    // future layout makes the canvas unusually short.
+    const octaveSpacing = rowH * 12;
+    if (octaveSpacing >= 24) {
+      const labelW = 27;
+      const labelH = 14;
+      const labelX = KEY_WIDTH - labelW - 1;
+      ctx.font = "600 10px sans-serif";
+      ctx.textAlign = "center";
+      ctx.textBaseline = "middle";
+      for (let p = PITCH_MIN; p <= PITCH_MAX; p++) {
+        if (p % 12 !== 0) continue;
+        const boundaryY = (pitchTop - p + 1) * rowH;
+        if (boundaryY < -labelH / 2 || boundaryY > H + labelH / 2) continue;
+        const labelY = Math.max(1, Math.min(H - labelH - 1, boundaryY - labelH / 2));
+        ctx.fillStyle = "rgba(18, 19, 25, 0.94)";
+        ctx.fillRect(labelX, labelY, labelW, labelH);
+        ctx.strokeStyle = "rgba(255, 255, 255, 0.28)";
+        ctx.lineWidth = 1;
+        ctx.strokeRect(labelX + 0.5, labelY + 0.5, labelW - 1, labelH - 1);
+        ctx.fillStyle = "#f2f2f6";
+        ctx.fillText(`C${p / 12 - 1}`, labelX + labelW / 2, labelY + labelH / 2 + 0.25);
       }
     }
+
     // Boundary between keyboard and note area.
-    ctx.strokeStyle = "#000";
+    ctx.strokeStyle = "rgba(0, 0, 0, 0.9)";
     ctx.lineWidth = 1;
     ctx.beginPath();
     ctx.moveTo(KEY_WIDTH + 0.5, 0);
     ctx.lineTo(KEY_WIDTH + 0.5, H);
     ctx.stroke();
+    ctx.restore();
   }
 }

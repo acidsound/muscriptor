@@ -9,6 +9,18 @@ MuScriptor is the first music transcription model that has been trained on a lar
 
 [Online Demo](https://muscriptor.kyutai.org) | [Paper](https://arxiv.org/abs/2607.08168v1) | [HuggingFace](https://huggingface.co/MuScriptor)
 
+## UI and timing improvements in this fork
+
+- Automatically estimates tempo, beat/downbeat positions, time signature, and
+  tempo changes before transcription, while also accepting a known BPM.
+- Lets you correct BPM (including `/2` and `x2`), meter, the Bar 1 downbeat
+  anchor, pre-roll/empty bars, and note quantization directly in the result UI.
+- Regenerates timing-aware MIDI from the retained note events without running
+  the transcription model again.
+- Provides a compact DAW-style 88-key piano roll with semitone lanes,
+  black/white-key shading, octave labels, bar grids, playback, follow-playhead,
+  click-to-seek, zoom, and Space-bar play/pause.
+
 <!-- TODO: record the demo GIF (web UI piano roll), save it as assets/demo.gif,
      then uncomment:
 <p align="center">
@@ -267,7 +279,11 @@ events back as Server-Sent Events. The UI accepts an audio file (WAV, or any
 format soundfile/libsndfile can read — mp3, flac, ogg, m4a, …) via drag-and-drop,
 renders a live piano roll while events arrive, auto-plays once enough notes
 are available, and crossfades between the original WAV and the synthesized
-MIDI playback.
+MIDI playback. It also estimates tempo, beats, downbeats, a tempo map, and the
+time signature. You can supply a known BPM before transcription, then edit the
+effective BPM, meter, tempo-map mode, bar-grid anchor, and quantization in the
+result view. Timing edits regenerate the downloadable MIDI without running the
+note transcription model again.
 
 ### One-time setup
 

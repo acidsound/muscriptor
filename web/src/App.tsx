@@ -10,6 +10,15 @@ import { InstrumentList } from "./components/InstrumentList";
 import { DropOverlay } from "./components/DropOverlay";
 import { Footer } from "./components/Footer";
 import { WelcomeScreen } from "./components/WelcomeScreen";
+import { TempoBarsPanel, type MidiRenderState } from "./components/TempoBarsPanel";
+import {
+  DEFAULT_TRANSCRIPTION_TIMING,
+  sameTimingGrid,
+  settingsFromAnalysis,
+  type TimingAnalysis,
+  type TimingSettings,
+  type TranscriptionTimingRequest,
+} from "./timing";
 
 /**
  * A failure surfaced on the welcome screen. `server` means the backend is
@@ -64,6 +73,14 @@ export function App() {
   const [stereo, setStereo] = useState(false);
   const [userScrolled, setUserScrolled] = useState(false);
   const [condSelected, setCondSelected] = useState<Set<string>>(() => new Set());
+  const [timingRequest, setTimingRequest] = useState<TranscriptionTimingRequest>(
+    DEFAULT_TRANSCRIPTION_TIMING,
+  );
+  const [timingAnalysis, setTimingAnalysis] = useState<TimingAnalysis | null>(null);
+  const [timingSettings, setTimingSettings] = useState<TimingSettings | null>(null);
+  const [timingEdited, setTimingEdited] = useState(false);
+  const [timingGridEdited, setTimingGridEdited] = useState(false);
+  const [midiRenderState, setMidiRenderState] = useState<MidiRenderState>({ status: "idle" });
   // True while a file is being dragged over the window. On the welcome screen
   // this swaps the panel's prompt in place instead of showing the overlay.
   const [dragging, setDragging] = useState(false);
@@ -78,7 +95,7 @@ export function App() {
   const appStateRef = useRef(appState);
   appStateRef.current = appState;
 
-  const { transcribe, abort } = useTranscription({
+  const { transcribe, abort, renderMidi, cancelMidiRender } = useTranscription({
     audio,
     rollRef,
     getConditioning: () => Array.from(condRef.current),
@@ -93,6 +110,13 @@ export function App() {
     setMidiUrl,
     setMidiBlob,
     setCurrentFile,
+    onTiming: (analysis) => {
+      setTimingAnalysis(analysis);
+      setTimingSettings(analysis === null ? null : settingsFromAnalysis(analysis));
+      setTimingEdited(false);
+      setTimingGridEdited(false);
+      setMidiRenderState({ status: "idle" });
+    },
     setUserScrolled,
     midiFilenameRef,
   });
@@ -104,7 +128,7 @@ export function App() {
     // Drop any leftover file error from a previous failed attempt.
     setError(null);
     setScreen("transcribe");
-    transcribe(selectedFile);
+    transcribe(selectedFile, timingRequest);
   }
 
   // Tear down the current transcription (in-flight or finished) and return to
@@ -121,6 +145,11 @@ export function App() {
     setInstruments([]);
     setMidiUrl(null);
     setMidiBlob(null);
+    setTimingAnalysis(null);
+    setTimingSettings(null);
+    setTimingEdited(false);
+    setTimingGridEdited(false);
+    setMidiRenderState({ status: "idle" });
     setUserScrolled(false);
     setAppState("idle");
     setScreen("welcome");
@@ -169,6 +198,51 @@ export function App() {
     document.body.dataset.state = appState;
   }, [appState]);
 
+  // Timing metadata controls only the musical grid and MIDI export. The
+  // piano-roll notes and browser playback remain in their original seconds.
+  useEffect(() => {
+    rollRef.current?.setTimingGrid(
+      timingSettings,
+      !timingGridEdited && timingAnalysis !== null
+        ? { beats: timingAnalysis.beats, downbeats: timingAnalysis.downbeats }
+        : undefined,
+    );
+  }, [timingAnalysis, timingGridEdited, timingSettings]);
+
+  // Timing edits regenerate MIDI from retained events after a short pause.
+  // Cleanup aborts an in-flight older request immediately, before the next
+  // debounce starts, so a stale response can never win the object-URL race.
+  useEffect(() => {
+    cancelMidiRender();
+    if (timingSettings === null || !timingEdited) return;
+    if (appState !== "done") {
+      if (appState === "transcribing") setMidiRenderState({ status: "waiting" });
+      return;
+    }
+
+    let cancelled = false;
+    const timer = window.setTimeout(() => {
+      setMidiRenderState({ status: "rendering" });
+      renderMidi(timingSettings)
+        .then(() => {
+          if (!cancelled) setMidiRenderState({ status: "ready" });
+        })
+        .catch((error: unknown) => {
+          if (cancelled || (error instanceof DOMException && error.name === "AbortError")) return;
+          setMidiRenderState({
+            status: "error",
+            message: error instanceof Error ? error.message : "Unknown error",
+          });
+        });
+    }, 450);
+
+    return () => {
+      cancelled = true;
+      window.clearTimeout(timer);
+      cancelMidiRender();
+    };
+  }, [appState, cancelMidiRender, renderMidi, timingEdited, timingSettings]);
+
   // Drag & drop works anywhere on the page; a fullscreen overlay (CSS, keyed off
   // `body.drag`) shows while a file is being dragged. dragenter/dragleave fire
   // on every child element, so keep a depth counter to know when the drag truly
@@ -216,9 +290,15 @@ export function App() {
     if (screen !== "transcribe") return;
     const onKey = (e: KeyboardEvent) => {
       if (e.code !== "Space" && e.key !== " ") return;
-      const tag = (e.target as HTMLElement | null)?.tagName;
-      if (tag === "INPUT" || tag === "BUTTON" || tag === "SELECT" || tag === "TEXTAREA")
+      if (e.repeat) return;
+      const target = e.target as HTMLElement | null;
+      if (
+        target?.closest(
+          "button, input, select, textarea, a, [role='button'], [contenteditable='true']",
+        )
+      ) {
         return;
+      }
       e.preventDefault();
       if (audio.state === "started") audio.pause();
       else audio.play();
@@ -328,6 +408,8 @@ export function App() {
           onUseExample={useExample}
           condSelected={condSelected}
           onCondChange={setCondSelected}
+          timing={timingRequest}
+          onTimingChange={setTimingRequest}
           onTranscribe={startTranscription}
           dragging={dragging}
           error={error}
@@ -335,7 +417,23 @@ export function App() {
         />
       ) : (
         <main className="mx-auto grid max-w-7xl grid-cols-[1fr_300px] gap-4 px-7 pb-12 pt-2 max-[760px]:grid-cols-1">
-          {/* Above the roll: exploring the result. */}
+          <TempoBarsPanel
+            analysis={timingAnalysis}
+            settings={timingSettings}
+            onChange={(next) => {
+              setTimingSettings(next);
+              setTimingEdited(true);
+              setTimingGridEdited(
+                timingAnalysis === null ||
+                  !sameTimingGrid(next, settingsFromAnalysis(timingAnalysis)),
+              );
+            }}
+            audio={audio}
+            transcribing={appState === "transcribing"}
+            renderState={midiRenderState}
+          />
+
+          {/* Keep transport controls immediately adjacent to the piano roll. */}
           <Controls
             audio={audio}
             clockRef={clockRef}

@@ -7,7 +7,9 @@ import {
 } from "react";
 import clsx from "clsx";
 import { ConditioningPanel } from "./ConditioningPanel";
+import { TimingInputPanel } from "./TimingInputPanel";
 import type { AppError } from "../App";
+import type { TranscriptionTimingRequest } from "../timing";
 
 const SERVER_DOWN = "The muscriptor server is temporarily unavailable.";
 
@@ -23,6 +25,8 @@ export function WelcomeScreen(props: {
   onUseExample: () => Promise<void>;
   condSelected: Set<string>;
   onCondChange: (next: Set<string>) => void;
+  timing: TranscriptionTimingRequest;
+  onTimingChange: (next: TranscriptionTimingRequest) => void;
   onTranscribe: () => void;
   /** True while a file is dragged over the window; swaps the prompt in place. */
   dragging: boolean;
@@ -36,6 +40,8 @@ export function WelcomeScreen(props: {
     onUseExample,
     condSelected,
     onCondChange,
+    timing,
+    onTimingChange,
     onTranscribe,
     dragging,
     error,
@@ -170,11 +176,16 @@ export function WelcomeScreen(props: {
 
       {error?.kind !== "server" && selectedFile !== null && (
         <>
+          <TimingInputPanel value={timing} onChange={onTimingChange} />
           <ConditioningPanel selected={condSelected} onChange={onCondChange} />
           <div className="flex justify-end">
             <button
               className="btn-primary rounded-xl px-9 py-3 text-base"
               onClick={onTranscribe}
+              disabled={
+                timing.tempoMode === "manual" &&
+                (timing.tempoBpm < 20 || timing.tempoBpm > 400)
+              }
             >
               Transcribe
             </button>

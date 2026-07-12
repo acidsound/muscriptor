@@ -182,7 +182,7 @@ export function PianoRollCanvas(props: {
 
   return (
     <section className="relative col-start-1 overflow-hidden rounded-card border border-line bg-[linear-gradient(180deg,rgba(255,255,255,0.02),transparent_60px),#0a0b0e] p-0 shadow-[0_1px_0_rgba(255,255,255,0.04)_inset,0_18px_40px_-28px_rgba(0,0,0,0.9)] animate-rise [animation-delay:0.12s]">
-      <canvas className="block h-[420px] w-full" width={1200} height={400} ref={canvasRef} />
+      <canvas className="block h-[666px] w-full" width={1200} height={666} ref={canvasRef} />
     </section>
   );
 }
